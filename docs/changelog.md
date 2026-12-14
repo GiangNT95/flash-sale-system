@@ -2,6 +2,14 @@
 
 History of the design in [spec.md](spec.md). Not needed to write code; the current design is in the spec sections.
 
+**v0.12 (14 December 2026)**, after the 100-order latency test kept failing:
+
+- The payment worker handles up to 5 events of a partition at once and commits only up to the first unfinished one; one order's events never run together (§4, §9, §11, §13).
+
+**v0.11 (14 December 2026)**, after a test with 1,000 buyers for 100 units left one buyer told `SOLD_OUT` while their order was in the DB:
+
+- An unknown COMMIT outcome no longer gives the reservation back; the retry, the take-over or the sweep settles it. A unit whose order was not written can be held for up to about 25 s (§8, §10).
+
 **v0.10 (14 December 2026)**, after CI showed 281 queries for 1,000 reads of one missing entry:
 
 - Requests of one process share one load of a missing entry; they wait at most 1 s (`503`), and the DB read is dropped after 10 s (§4, §9, §10, §11).
