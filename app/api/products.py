@@ -127,7 +127,7 @@ async def _publish_change(product: ProductInfo, write_gate: bool) -> None:
             pipe.set(r.price_key(product.id), f"{product.price:.2f}")
             await pipe.execute()
     await catalog.set_product_active(product.id, product.is_active)
-    await catalog.invalidate(product.id)
+    await catalog.store_entry(product)
 
 
 @router.post(
@@ -165,7 +165,7 @@ async def update_product(product_id: uuid.UUID, body: ProductUpdate) -> ProductR
     changes = body.model_dump(exclude_unset=True)
     if not GATE_FIELDS & changes.keys():
         info = await _apply_update(product_id, changes)
-        await catalog.try_after_commit(catalog.invalidate(info.id), "deleting the cache entry")
+        await catalog.try_after_commit(catalog.store_entry(info), "writing the cache entry")
         return await _response(info)
     # Under the sync lock, so a sync cannot overwrite the gate with an older value.
     async with r.redis_lock(r.LOCK_STOCK_SYNC, 30_000, wait_s=LOCK_WAIT_S) as acquired:

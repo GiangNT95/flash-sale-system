@@ -104,8 +104,8 @@ async def sync_products(product_ids: list[uuid.UUID]) -> None:
                         await _rebuild(session, pid)
 
 
-async def find_unloaded() -> list[uuid.UUID]:
-    """Products on sale or starting within 5 minutes with a counter, gate or price missing."""
+async def _on_sale_soon() -> list[uuid.UUID]:
+    """Active products on sale or starting within 5 minutes."""
     async with get_sessionmaker()() as session:
         ids = (
             await session.scalars(
@@ -114,6 +114,11 @@ async def find_unloaded() -> list[uuid.UUID]:
                 )
             )
         ).all()
+    return list(ids)
+
+
+async def _without_stock(ids: list[uuid.UUID]) -> list[uuid.UUID]:
+    """Those with a counter, gate or gate price missing."""
     if not ids:
         return []
     async with r.get_redis().pipeline(transaction=False) as pipe:
@@ -123,6 +128,10 @@ async def find_unloaded() -> list[uuid.UUID]:
     return [pid for pid, count in zip(ids, counts) if count < 3]
 
 
+async def find_unloaded() -> list[uuid.UUID]:
+    return await _without_stock(await _on_sale_soon())
+
+
 async def sync_unloaded() -> None:
     if missing := await find_unloaded():
         await sync_products(missing)
@@ -130,7 +139,10 @@ async def sync_unloaded() -> None:
 
 async def warm_up() -> None:
     await catalog.rebuild_missing_id_sets()
-    if missing := await find_unloaded():
-        for pid in missing:
-            await catalog.rebuild_entry(pid)
+    soon = await _on_sale_soon()
+    missing = await _without_stock(soon)
+    # The entry is kept warm on its own: it can expire while the stock stays loaded.
+    for pid in {*missing, *await catalog.entries_to_refill(soon)}:
+        await catalog.rebuild_entry(pid)
+    if missing:
         await sync_products(missing)

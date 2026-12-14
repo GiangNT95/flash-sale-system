@@ -70,7 +70,8 @@ async def test_stale_entry_does_not_wait_for_a_slow_database(db_client, shop, mo
     await background.drain()
 
 
-async def test_1000_reads_of_a_missing_entry_cost_one_query(db_client, shop):
+async def test_1000_reads_of_a_missing_entry_cost_one_query(db_client, shop, monkeypatch):
+    monkeypatch.setattr(catalog, "LOAD_WAIT_S", 30)
     product = await shop.product(load=False)
     with Statements() as sql:
         found = await asyncio.gather(
@@ -140,3 +141,115 @@ async def test_admin_writes_update_the_id_set_at_once(db_client, shop):
     assert await r.get_redis().sismember(r.ACTIVE_IDS, product)
     await db_client.patch(f"/products/{product}", json={"is_active": False}, headers=ADMIN)
     assert not await r.get_redis().sismember(r.ACTIVE_IDS, product)
+
+
+async def test_a_slow_database_still_gets_one_query(db_client, shop, monkeypatch):
+    product = await shop.product(load=False)
+    monkeypatch.setattr(catalog, "LOAD_WAIT_S", 30)
+    read = catalog.read_product
+
+    async def slow(product_id):
+        await asyncio.sleep(0.5)
+        return await read(product_id)
+
+    monkeypatch.setattr(catalog, "read_product", slow)
+    with Statements() as sql:
+        found = await asyncio.gather(
+            *(catalog.get_product(uuid.UUID(product)) for _ in range(1000))
+        )
+    assert all(info is not None for info in found)
+    assert sql.count == 1
+
+
+async def test_an_admin_write_leaves_the_new_entry_in_the_cache(db_client, shop):
+    product = await shop.product()
+    url = f"/products/{product}"
+    await db_client.patch(url, json={"name": "Renamed"}, headers=ADMIN)
+    with Statements() as sql:
+        response = await db_client.get(url)
+    assert (response.json()["name"], sql.count) == ("Renamed", 0)
+
+
+async def test_the_warm_up_refills_the_entry_of_a_loaded_product(db_client, shop):
+    await clean_database()
+    product = await shop.product()  # counter, gate and price are all there
+    await r.get_redis().delete(r.cache_key(product))
+    await stock_sync.warm_up()
+    assert await r.get_redis().exists(r.cache_key(product)) == 1
+
+
+async def test_a_waiting_request_gives_up_but_the_load_still_fills_the_cache(
+    db_client, shop, monkeypatch
+):
+    product = await shop.product(load=False)
+    monkeypatch.setattr(catalog, "LOAD_WAIT_S", 0.1)
+    read = catalog.read_product
+
+    async def slow(product_id):
+        await asyncio.sleep(0.5)
+        return await read(product_id)
+
+    monkeypatch.setattr(catalog, "read_product", slow)
+    response = await db_client.get(f"/products/{product}")
+    assert (response.status_code, response.json()["code"]) == (503, "SERVICE_UNAVAILABLE")
+    assert "Retry-After" in response.headers
+    await asyncio.sleep(0.8)
+    assert await r.get_redis().exists(r.cache_key(product)) == 1
+
+
+async def test_a_load_that_never_ends_is_dropped(db_client, shop, monkeypatch):
+    product = await shop.product(load=False)
+    monkeypatch.setattr(catalog, "LOAD_TIMEOUT_S", 0.2)
+    read = catalog.read_product
+
+    async def hang(product_id):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(catalog, "read_product", hang)
+    assert (await db_client.get(f"/products/{product}")).status_code == 503
+    monkeypatch.setattr(catalog, "read_product", read)
+    assert (await db_client.get(f"/products/{product}")).status_code == 200
+
+
+async def test_missing_entries_of_many_products_share_two_connections(
+    db_client, shop, monkeypatch
+):
+    products = [uuid.UUID(await shop.product(load=False)) for _ in range(8)]
+    monkeypatch.setattr(catalog, "LOAD_WAIT_S", 30)
+    read = catalog.read_product
+    running, peak = 0, 0
+
+    async def counted(product_id):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.05)
+        running -= 1
+        return await read(product_id)
+
+    monkeypatch.setattr(catalog, "read_product", counted)
+    assert len(await catalog.get_products(products)) == 8
+    assert peak == 2
+
+
+async def test_a_load_from_before_an_admin_write_does_not_overwrite_it(
+    db_client, shop, monkeypatch
+):
+    product = await shop.product(load=False)
+    read = catalog.read_product
+    was_read, resume = asyncio.Event(), asyncio.Event()
+
+    async def held(product_id):
+        info = await read(product_id)
+        was_read.set()
+        await resume.wait()
+        return info
+
+    monkeypatch.setattr(catalog, "read_product", held)
+    early = asyncio.create_task(catalog.get_product(uuid.UUID(product)))
+    await was_read.wait()
+    monkeypatch.setattr(catalog, "read_product", read)
+    await db_client.patch(f"/products/{product}", json={"name": "Renamed"}, headers=ADMIN)
+    resume.set()
+    await early
+    assert (await db_client.get(f"/products/{product}")).json()["name"] == "Renamed"

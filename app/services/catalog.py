@@ -6,6 +6,7 @@ import logging
 import random
 import time
 import uuid
+import weakref
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -13,6 +14,7 @@ from decimal import Decimal
 from redis.exceptions import RedisError
 from sqlalchemy import select
 
+from app.api.errors import service_unavailable
 from app.core import background
 from app.core import redis as r
 from app.db.models import Product, User
@@ -23,6 +25,15 @@ logger = logging.getLogger(__name__)
 SOFT_TTL_S = 60
 SOFT_TTL_JITTER_S = 10
 HARD_TTL_S = 600
+REFILL_BELOW_TTL_S = 30  # the warm-up refills an entry before it expires
+LOAD_WAIT_S = 1.0  # how long a request waits for a missing entry
+LOAD_TIMEOUT_S = 10.0  # how long one DB read for the cache may take
+LOAD_CONCURRENCY = 2  # DB connections of one process that cache reads may hold
+
+# The load in flight for each missing entry, shared by every request of this process.
+_loading: dict[uuid.UUID, asyncio.Task] = {}
+# A semaphore belongs to one event loop.
+_slots: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 @dataclass(frozen=True)
@@ -77,10 +88,21 @@ async def read_product(product_id: uuid.UUID) -> ProductInfo | None:
         return ProductInfo.from_row(row) if row else None
 
 
-async def rebuild_entry(product_id: uuid.UUID) -> ProductInfo | None:
-    info = await read_product(product_id)
+async def _read_for_cache(product_id: uuid.UUID) -> ProductInfo | None:
+    """A cap on connections, so that cache reads cannot starve the order transactions."""
+    loop = asyncio.get_running_loop()
+    if loop not in _slots:
+        _slots[loop] = asyncio.Semaphore(LOAD_CONCURRENCY)
+    async with asyncio.timeout(LOAD_TIMEOUT_S), _slots[loop]:
+        return await read_product(product_id)
+
+
+async def rebuild_entry(product_id: uuid.UUID, only_if_missing: bool = False) -> ProductInfo | None:
+    info = await _read_for_cache(product_id)
     if info is not None:
-        await r.get_cache_redis().set(r.cache_key(product_id), info.dump(), ex=HARD_TTL_S)
+        await r.get_cache_redis().set(
+            r.cache_key(product_id), info.dump(), ex=HARD_TTL_S, nx=only_if_missing
+        )
     return info
 
 
@@ -99,11 +121,34 @@ async def _load_missing(product_id: uuid.UUID) -> ProductInfo | None:
             if acquired:
                 # Another request may have filled it between our miss and the lock.
                 raw = await cache.get(r.cache_key(product_id))
-                return ProductInfo.load(raw)[0] if raw else await rebuild_entry(product_id)
+                if raw:
+                    return ProductInfo.load(raw)[0]
+                # Never over an entry that an admin write stored while we were reading.
+                return await rebuild_entry(product_id, only_if_missing=True)
         await asyncio.sleep(0.05)
         if raw := await cache.get(r.cache_key(product_id)):
             return ProductInfo.load(raw)[0]
-    return await read_product(product_id)
+    return await _read_for_cache(product_id)
+
+
+def _forget(product_id: uuid.UUID, task: asyncio.Task) -> None:
+    if _loading.get(product_id) is task:
+        del _loading[product_id]
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning("loading product %s failed: %r", product_id, task.exception())
+
+
+async def _load_shared(product_id: uuid.UUID) -> ProductInfo | None:
+    """One load per product and process; the others wait for its result."""
+    task = _loading.get(product_id)
+    if task is None or task.done():
+        task = _loading[product_id] = asyncio.create_task(_load_missing(product_id))
+        task.add_done_callback(lambda done: _forget(product_id, done))
+    try:
+        # Shielded: a request that gives up leaves the load running for the others.
+        return await asyncio.wait_for(asyncio.shield(task), LOAD_WAIT_S)
+    except TimeoutError:
+        raise service_unavailable() from None
 
 
 async def get_products(product_ids: list[uuid.UUID]) -> list[ProductInfo]:
@@ -121,7 +166,7 @@ async def get_products(product_ids: list[uuid.UUID]) -> list[ProductInfo]:
         found.append(info)
         if not fresh:
             background.spawn(_refresh(pid), f"refresh:{pid}", min_interval_s=1)
-    loaded = await asyncio.gather(*(_load_missing(pid) for pid in missing))
+    loaded = await asyncio.gather(*(_load_shared(pid) for pid in missing))
     return found + [info for info in loaded if info is not None]
 
 
@@ -130,8 +175,19 @@ async def get_product(product_id: uuid.UUID) -> ProductInfo | None:
     return products[0] if products else None
 
 
-async def invalidate(product_id: uuid.UUID) -> None:
-    await r.get_cache_redis().delete(r.cache_key(product_id))
+async def store_entry(info: ProductInfo) -> None:
+    """After an admin write: the new entry replaces the old one, so no reader misses."""
+    _loading.pop(info.id, None)  # a later request must not join a load from before the write
+    await r.get_cache_redis().set(r.cache_key(info.id), info.dump(), ex=HARD_TTL_S)
+
+
+async def entries_to_refill(product_ids: list[uuid.UUID]) -> list[uuid.UUID]:
+    """Those whose entry is missing (TTL -2) or about to expire."""
+    async with r.get_cache_redis().pipeline(transaction=False) as pipe:
+        for pid in product_ids:
+            pipe.ttl(r.cache_key(pid))
+        ttls = await pipe.execute()
+    return [pid for pid, ttl in zip(product_ids, ttls) if ttl < REFILL_BELOW_TTL_S]
 
 
 # --- users:known and catalog:active_ids ---

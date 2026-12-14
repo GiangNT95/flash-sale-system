@@ -2,6 +2,12 @@
 
 History of the design in [spec.md](spec.md). Not needed to write code; the current design is in the spec sections.
 
+**v0.10 (14 December 2026)**, after CI showed 281 queries for 1,000 reads of one missing entry:
+
+- Requests of one process share one load of a missing entry; they wait at most 1 s (`503`), and the DB read is dropped after 10 s (§4, §9, §10, §11).
+- Cache reads hold at most 2 DB connections per process (§4, §9).
+- Admin writes store the new cache entry instead of deleting it, and the warm-up refills entries that are missing or about to expire (§4, §8, §10).
+
 **v0.9 (12 December 2026)**, after a second review (points 6–10 and the small items):
 
 - `users:known` and `catalog:active_ids` are back within seconds after a Redis restart (the 10 s warm-up and the API both rebuild a missing set); `catalog:active_ids` is a Redis SET, not a stale-while-revalidate blob, so the order path does one `SISMEMBER` (§4, §8, §9).
