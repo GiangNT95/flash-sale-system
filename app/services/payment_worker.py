@@ -8,6 +8,7 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 
 from aiokafka import ConsumerRebalanceListener, TopicPartition
 from redis import exceptions as redis_errors
@@ -28,6 +29,7 @@ TIMEOUT_BACKOFF_S = (0.5, 1, 2)
 ERROR_BACKOFF_S = (1, 2, 4)
 MAX_TRANSIENT_BACKOFF_S = 30
 STUCK_AFTER_S = 60
+MAX_IN_FLIGHT = 5  # events of one partition handled at once
 
 TRANSIENT_REDIS = (
     redis_errors.ConnectionError,
@@ -167,21 +169,63 @@ async def _report_stuck() -> None:
         pass  # /health is degraded by Redis anyway
 
 
-async def _consume_partition(consumer, producer, partition: TopicPartition) -> None:
-    """One event at a time: a committed offset means every earlier event is done."""
+async def _run_event(record, producer, earlier: asyncio.Task | None) -> None:
+    """Ends only once the event is done with, so its offset may be committed."""
+    if earlier:
+        await asyncio.wait([earlier])  # two events of one order never run together
     while True:
         try:
-            records = await consumer.getmany(partition, timeout_ms=500, max_records=1)
-            for record in records.get(partition, []):
-                await process(record.value, producer)
-                await consumer.commit({partition: record.offset + 1})
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            # For example a commit refused during a rebalance: the event is redelivered.
-            logger.warning("partition %d: %r", partition.partition, exc)
+            await process(record.value, producer)
+            return
+        except Exception as exc:  # `process` handles failures: anything here is a bug
+            logger.error("event at offset %d escaped: %r", record.offset, exc)
             await asyncio.sleep(1)
 
+
+async def _consume_partition(consumer, producer, partition: TopicPartition) -> None:
+    """Events run side by side, so a slow payment holds no other order.
+
+    A commit says "everything before this offset is done", so it only moves up to the first
+    event still running. Events after it that are done are delivered again after a crash,
+    which is harmless: every step is safe to repeat.
+    """
+    window: deque = deque()  # (offset, key, task), in offset order
+    done_up_to = None  # still to be committed
+    try:
+        while True:
+            try:
+                running = [task for _, _, task in window if not task.done()]
+                room = MAX_IN_FLIGHT - len(running)
+                if room:
+                    # Short while events run, so their commit does not wait for new ones.
+                    timeout_ms = 100 if running else 500
+                    records = await consumer.getmany(
+                        partition, timeout_ms=timeout_ms, max_records=room
+                    )
+                    for record in records.get(partition, []):
+                        earlier = next(
+                            (t for _, key, t in reversed(window) if key == record.key), None
+                        )
+                        task = asyncio.create_task(_run_event(record, producer, earlier))
+                        window.append((record.offset, record.key, task))
+                else:
+                    await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+
+                while window and window[0][2].done():
+                    done_up_to = window.popleft()[0] + 1
+                if done_up_to is not None:
+                    await consumer.commit({partition: done_up_to})
+                    done_up_to = None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # For example a commit refused during a rebalance: it is sent again.
+                logger.warning("partition %d: %r", partition.partition, exc)
+                await asyncio.sleep(1)
+    finally:
+        for _, _, task in window:
+            task.cancel()
+        await asyncio.gather(*(task for _, _, task in window), return_exceptions=True)
 
 class PartitionTasks(ConsumerRebalanceListener):
     """One task per assigned partition, so partitions are worked off in parallel."""
@@ -192,7 +236,7 @@ class PartitionTasks(ConsumerRebalanceListener):
         self.tasks: dict[TopicPartition, asyncio.Task] = {}
 
     async def stop(self) -> None:
-        # Cancelling mid-event is safe: nothing is committed and every step repeats.
+        # Cancelling mid-event is safe: it is not committed and every step repeats.
         tasks = list(self.tasks.values())
         self.tasks.clear()
         for task in tasks:

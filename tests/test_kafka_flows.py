@@ -12,13 +12,14 @@ import uuid
 import pytest
 from aiokafka import AIOKafkaConsumer
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.config import get_settings
 from app.core import kafka
-from app.db.models import Order, OrderEvent, OrderStatus, Outbox
+from app.db.models import Order, OrderEvent, OrderStatus, Outbox, Payment
 from app.db.session import get_sessionmaker
-from app.services import order_service, outbox_relay, payment_worker, settlement, sweeps
+from app.services import order_service, outbox_relay, payment_simulator, payment_worker
+from app.services import settlement, sweeps
 from tests.support import clean_database, gather_limited
 from tests.test_orders import buy, counter, quantity
 
@@ -159,3 +160,42 @@ async def test_bad_event_reaches_the_real_dlq(db_client, topics):
         await consumer.stop()
         await producer.stop()
     assert json.loads(record.value) == bad
+
+
+async def test_a_hanging_payment_holds_no_other_order_and_is_not_lost(
+    db_client, shop, topics, monkeypatch
+):
+    run, *_ = topics
+    users, product = await shop.users(30), await shop.product(quantity=30)
+    charge = payment_simulator.charge
+    hanging: list[uuid.UUID] = []
+    provider_hangs = True
+
+    async def first_one_hangs(order_id, amount, forced=None):
+        if provider_hangs:
+            hanging.append(order_id) if not hanging else None
+            if order_id == hanging[0]:
+                await asyncio.sleep(3600)
+        return await charge(order_id, amount, "success")  # no random declines here
+
+    async def statuses():
+        async with get_sessionmaker()() as session:
+            return list(await session.scalars(select(Order.status)))
+
+    monkeypatch.setattr(payment_simulator, "charge", first_one_hangs)
+    run(outbox_relay)
+    worker = asyncio.create_task(payment_worker.main())
+    await gather_limited(10, (buy(db_client, u, product) for u in users))
+    for _ in range(150):
+        if (await statuses()).count(OrderStatus.paid) == 29:
+            break
+        await asyncio.sleep(0.2)
+    assert (await statuses()).count(OrderStatus.paid) == 29
+    worker.cancel()  # dies with the first order unfinished
+    await asyncio.gather(worker, return_exceptions=True)
+
+    provider_hangs = False
+    run(payment_worker)  # the unfinished event must be delivered again
+    assert set(await all_final(30, timeout_s=60)) == {OrderStatus.paid}
+    async with get_sessionmaker()() as session:
+        assert await session.scalar(select(func.count()).select_from(Payment)) == 30
