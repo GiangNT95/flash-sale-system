@@ -200,8 +200,13 @@ async def _retry(purchase: Purchase, age_ms: int) -> OrderView:
     return await _db_step(purchase, started + DB_STEP_S, taken_over=True)
 
 
-async def _write_order(purchase: Purchase, deadline: float) -> OrderView:
-    """The order transaction. The inventory UPDATE stays last: the hot row is locked briefly."""
+async def _write_order(
+    purchase: Purchase, deadline: float, committing: asyncio.Event
+) -> OrderView:
+    """The order transaction. The inventory UPDATE stays last: the hot row is locked briefly.
+
+    `committing` is set once nothing but the COMMIT is left.
+    """
 
     async def set_timeouts(session) -> None:
         left_ms = max(int((deadline - time.monotonic()) * 1000), 1)
@@ -269,26 +274,31 @@ async def _write_order(purchase: Purchase, deadline: float) -> OrderView:
         if time.monotonic() >= deadline:
             raise TimeoutError("DB step overran before COMMIT")
         view = view_of(order)
+        committing.set()
     return view
 
 
 async def _db_step(purchase: Purchase, deadline: float, taken_over: bool = False) -> OrderView:
+    committing = asyncio.Event()
     try:
         left = deadline - time.monotonic()
         if left < DB_STEP_MIN_S:
             raise TimeoutError("no time left for the DB step")
         async with asyncio.timeout(left):
-            view = await _write_order(purchase, deadline)
+            view = await _write_order(purchase, deadline, committing)
     except _Refused as refused:
         await _give_back(purchase, refused.mode)
         raise refused.error from None
     except IntegrityError as exc:
         return await _on_integrity_error(purchase, exc, taken_over)
     except Exception as exc:
-        # Unreachable, timed out or COMMIT outcome unknown. If it did commit,
-        # the retry finds the order by its key.
-        logger.warning("order transaction failed: %r", exc)
-        await _give_back(purchase, "both")
+        if committing.is_set():
+            # The order may exist. Keep the reservation: the retry finds the order by its
+            # key even when sold out, and the sweep frees the unit if there is none.
+            logger.warning("COMMIT outcome unknown: %r", exc)
+        else:
+            logger.warning("order transaction failed: %r", exc)
+            await _give_back(purchase, "both")
         raise service_unavailable() from exc
     await _settle(purchase)
     logger.info(

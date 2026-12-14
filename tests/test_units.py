@@ -10,6 +10,7 @@ from redis import exceptions as redis_errors
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+from sqlalchemy.ext.asyncio import AsyncSessionTransaction
 
 from app.api import health
 from app.config import get_settings
@@ -94,26 +95,45 @@ async def test_user_missing_from_the_db(db_client, shop):
 
 
 async def test_commit_outcome_unknown(db_client, shop, monkeypatch):
-    """The order committed, but the API never heard: give back, and the retry finds it."""
-    (user,), product = await shop.users(1), await shop.product()
-    write = order_service._write_order
+    """The order committed, but the API never heard: the reservation stays, so a retry finds it."""
+    (user, other), product = await shop.users(2), await shop.product(quantity=1)
+    commit = AsyncSessionTransaction.__aexit__
 
-    async def lost_answer(*args):
-        await write(*args)
-        raise OSError("connection lost at COMMIT")
+    async def unheard(transaction, *exc_info):
+        await commit(transaction, *exc_info)
+        await asyncio.sleep(5)  # past the 2 s bound of the DB step
 
     with monkeypatch.context() as patch:
-        patch.setattr(order_service, "_write_order", lost_answer)
+        patch.setattr(AsyncSessionTransaction, "__aexit__", unheard)
         first = await buy(db_client, user, product, key="k")
     assert first.json()["code"] == "SERVICE_UNAVAILABLE"
-    assert (await counter(product), await quantity(product)) == (5, 4)
+    assert (await counter(product), await quantity(product), await buyer_count(product)) == (0, 0, 1)
 
+    assert (await buy(db_client, other, product)).json()["code"] == "SOLD_OUT"
     retry = await buy(db_client, user, product, key="k")
-    assert retry.status_code == 202
+    assert retry.status_code == 202, retry.text  # sold out, and still told about the order
     assert await order_count(product) == 1
-    # The retry's own unit goes back: Redis stays 1 above the DB until the DB refuses it (spec §10).
-    assert (await counter(product), await quantity(product), await buyer_count(product)) == (5, 4, 1)
 
+
+async def test_commit_that_never_happened_is_taken_over_later(db_client, shop, monkeypatch):
+    (user,), product = await shop.users(1), await shop.product()
+    commit = AsyncSessionTransaction.__aexit__
+
+    async def lost(transaction, *exc_info):
+        error = OSError("connection lost at COMMIT")
+        await commit(transaction, OSError, error, None)  # rolls back
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSessionTransaction, "__aexit__", lost)
+        first = await buy(db_client, user, product, key="k")
+    assert first.json()["code"] == "SERVICE_UNAVAILABLE"
+    assert (await counter(product), await quantity(product), await buyer_count(product)) == (4, 5, 1)
+    assert (await buy(db_client, user, product, key="k")).json()["code"] == "REQUEST_IN_PROGRESS"
+
+    await r.get_redis().zadd(r.reserving_key(product), {user: 0})  # as if 5 s had passed
+    assert (await buy(db_client, user, product, key="k")).status_code == 202
+    assert (await counter(product), await quantity(product), await order_count(product)) == (4, 4, 1)
 
 @pytest.mark.parametrize(
     ("status", "http", "left", "held"),

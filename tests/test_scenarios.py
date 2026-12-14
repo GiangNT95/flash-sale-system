@@ -83,22 +83,26 @@ async def test_1000_buyers_for_100_units(db_client, clean, shop):
     users, product = await shop.users(1000), await shop.product(quantity=100)
     await catalog.rebuild_entry(uuid.UUID(product))  # as the scheduler's warm-up does
 
+    interrupted = set()  # buyers who got a 503: their retries may read the DB
+
     async def client_rules(user):
-        """Spec §7: a 503 is retried with the same key. 100 winners at once can outwait the pool."""
-        for _ in range(30):
+        """Spec §7: retry with the same key. 100 winners at once can outwait the pool."""
+        for _ in range(40):  # past the 5 s after which a retry takes a reservation over
             response = await buy(db_client, user, product, key="k")
-            if response.status_code != 503:
+            if response.status_code == 503:
+                interrupted.add(user)
+            elif response.json().get("code") != "REQUEST_IN_PROGRESS":
                 break
             await asyncio.sleep(0.2)
-        return response
+        return user, response
 
     with QueriesPerRequest() as sql:
         results = await gather_limited(100, (sql.measure(client_rules(u)) for u in users))
-    won = [queries for response, queries in results if response.status_code == 202]
-    lost = [(response, queries) for response, queries in results if response.status_code != 202]
+    won = [queries for (_, response), queries in results if response.status_code == 202]
+    lost = [(u, x, queries) for (u, x), queries in results if x.status_code != 202]
     assert len(won) == 100 and min(won) > 0
-    assert {response.json()["code"] for response, _ in lost} == {"SOLD_OUT"}
-    assert sum(queries for _, queries in lost) == 0
+    assert {response.json()["code"] for _, response, _ in lost} == {"SOLD_OUT"}
+    assert sum(queries for user, _, queries in lost if user not in interrupted) == 0
     assert await order_count(product) == 100
     assert (await counter(product), await quantity(product)) == (0, 0)
 
